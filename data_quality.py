@@ -3,8 +3,7 @@ import json
 from pathlib import Path
 
 import duckdb
-
-
+from exploration import explorer_colonne
 def quote_identifier(name):
     return '"' + name.replace('"', '""') + '"'
 
@@ -74,14 +73,13 @@ def prepare_table(connection):
         "lignes_apres": after,
     }
 
-def profile_dataset(args):
+def profile_dataset(csv_path,*,preparer=False):
     with duckdb.connect() as connection:
-        connection.read_csv(args.csv_path, header=True).create("donnees")
+        connection.read_csv(str(csv_path), header=True).create("donnees")
 
         summary = connection.execute("SUMMARIZE donnees")
         fields = [column[0] for column in summary.description]
         profiles = [dict(zip(fields, row)) for row in summary.fetchall()]
-        profiles_by_name = {item["column_name"]: item for item in profiles}
 
         row_count = connection.execute("SELECT COUNT(*) FROM donnees").fetchone()[0]
         unique_count = connection.execute(
@@ -100,6 +98,29 @@ def profile_dataset(args):
             profile["manquantes"] = connection.execute(
                 f"SELECT COUNT(*) FROM donnees WHERE {condition}"
             ).fetchone()[0]
+            profile["manquantes_pct"] = (
+                profile["manquantes"] / row_count * 100 if row_count > 0 else None
+            )
+            
+            column_type = profile["column_type"].strip().upper()
+            is_numeric = (
+                column_type in {
+                    "TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT",
+                    "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT",
+                    "FLOAT", "DOUBLE", "REAL",
+                }
+                or column_type.startswith("DECIMAL(")
+            )
+            profile["exploration"] = explorer_colonne(
+                connection,
+                column,
+                column_type,
+                is_numeric=is_numeric,
+            )
+            if is_numeric:
+                profile["valeurs_atypiques"] = outlier_report(
+                    connection, column, profile
+                )
 
          
 
@@ -108,23 +129,24 @@ def profile_dataset(args):
             "doublons_exacts": row_count - unique_count,
             "colonnes": profiles,
         }
-        report["preparation"] = prepare_table(connection)
-        if args.sortie is not None:
-            if args.sortie.exists():
-                raise FileExistsError(f"Le fichier existe déjà : {args.sortie}")
+        if preparer:
+            report["preparation"] = prepare_table(connection)
+            if args.sortie is not None:
+                if args.sortie.exists():
+                    raise FileExistsError(f"Le fichier existe déjà : {args.sortie}")
 
-            distinct = "DISTINCT " if args.dedoublonner else ""
-            sql = f"SELECT {distinct}* FROM donnees"
-            if args.requise:
-                filters = [
-                    f"NOT ({missing_conditions[name]})" for name in args.requise
-                ]
-                sql += " WHERE " + " AND ".join(filters)
+                distinct = "DISTINCT " if args.dedoublonner else ""
+                sql = f"SELECT {distinct}* FROM donnees"
+                if args.requise:
+                    filters = [
+                        f"NOT ({missing_conditions[name]})" for name in args.requise
+                    ]
+                    sql += " WHERE " + " AND ".join(filters)
 
-            cleaned = connection.sql(sql)
-            report["lignes_apres"] = cleaned.count("*").fetchone()[0]
-            args.sortie.parent.mkdir(parents=True, exist_ok=True)
-            cleaned.write_csv(str(args.sortie), header=True)
+                cleaned = connection.sql(sql)
+                report["lignes_apres"] = cleaned.count("*").fetchone()[0]
+                args.sortie.parent.mkdir(parents=True, exist_ok=True)
+                cleaned.write_csv(str(args.sortie), header=True)
 
         return report
 
@@ -137,4 +159,9 @@ if __name__ == "__main__":
     parser.add_argument("--dedoublonner", action="store_true")
     parser.add_argument("--sortie", type=Path)
     args = parser.parse_args()
-    print(json.dumps(profile_dataset(args), indent=2, ensure_ascii=False, default=str))
+    if args.sortie is not None:
+        if args.sortie.exists():
+            raise FileExistsError(f"Le fichier existe déjà : {args.sortie}")
+
+    report = profile_dataset(args.csv_path)
+    print(json.dumps(report, indent=2, ensure_ascii=False, default=str))
