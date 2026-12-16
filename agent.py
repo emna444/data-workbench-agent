@@ -1,14 +1,11 @@
 import argparse
 import json
 import os
-from pyexpat.errors import messages
-from pyexpat.errors import messages
-from dotenv import load_dotenv
 import duckdb
-from google import genai
 from pathlib import Path
 import plotly.graph_objects as go
-from data_quality import prepare_table
+from workbench.profiling import prepare_table
+from workbench.settings import gemini_client
 SQL_TOOL = {
     "type": "function",
     "name": "run_sql",
@@ -21,7 +18,6 @@ SQL_TOOL = {
         "required": ["sql"],
     },
 }
-load_dotenv()
 
 
 
@@ -66,24 +62,23 @@ def export_chart(result, question, output_path):
     figure.write_html(str(output_path))
     print(f"Graphique créé : {output_path}")
 
-def answer_question(csv_path, question,chart_path=None, report_path=None):
-    client = genai.Client(api_key=os.environ["GOOGLE_API_KEY"])
+def analyze_question(csv_path, question, *, preparer=False):
+    client = gemini_client()
     model = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 
     with duckdb.connect() as connection:
         data = connection.read_csv(csv_path, header=True)
         data.create("donnees")
-        preparation = prepare_table(connection)
-        print(json.dumps(preparation, indent=2, ensure_ascii=False))
-
-        table = connection.table("donnees_preparees")
+        preparation = prepare_table(connection) if preparer else None
+        table_name = "donnees_preparees" if preparer else "donnees"
+        table = connection.table(table_name)
         schema = dict(zip(table.columns, map(str, table.types)))
         connection.execute("SET enable_external_access = false")
         connection.execute("SET lock_configuration = true")
         instructions = (
-            "Réponds en français. Utilise aggregate_data pour calculer la réponse. "
-            "Pour un comptage, omets column. Sans regroupement, omets group_by. "
-            "Si la question est ambiguë, demande une précision."
+            "Réponds en français. Utilise run_sql et des requêtes SELECT DuckDB "
+            f"sur la table {table_name} pour calculer la réponse. "
+            "Si la question est ambiguë, demande une précision. "
             "Si DuckDB renvoie une erreur, utilise-la pour corriger la requête. "
             "Appuie chaque réponse chiffrée sur un résultat SQL réussi. "
         )
@@ -91,7 +86,7 @@ def answer_question(csv_path, question,chart_path=None, report_path=None):
             "type": "user_input",
             "content": [{
                 "type": "text",
-                "text": json.dumps({"table": "donnees", "schema": schema, "question": question}),
+                "text": json.dumps({"table": table_name, "schema": schema, "question": question}),
             }],
         }]
 
@@ -101,7 +96,8 @@ def answer_question(csv_path, question,chart_path=None, report_path=None):
         trace_sql = []
         for turn in range(max_sql_calls + 1):
             # Le dernier tour sert à répondre à partir des résultats obtenus.
-            tools = [SQL_TOOL] if turn < max_sql_calls else []
+            tool = {**SQL_TOOL, "description": f"Exécute un SELECT DuckDB sur {table_name}."}
+            tools = [tool] if turn < max_sql_calls else []
 
             response = client.interactions.create(
                 model=model,
@@ -115,36 +111,24 @@ def answer_question(csv_path, question,chart_path=None, report_path=None):
             calls = [step for step in steps if step.type == "function_call"]
 
             if not calls:
-                if chart_path is not None and last_result is not None:
-                    export_chart(last_result, question, chart_path)
-                answer = response.output_text or "Gemini n'a pas renvoyé de réponse."
-
-                if report_path is not None:
-                    report = {
-                        "source": Path(csv_path).name,
-                        "question": question,
-                        "preparation": preparation,
-                        "requetes": trace_sql,
-                        "dernier_resultat": last_result,
-                        "reponse": answer,
-                    }
-                    report_path.parent.mkdir(parents=True, exist_ok=True)
-                    report_path.write_text(
-                        json.dumps(report, indent=2, ensure_ascii=False, default=str),
-                        encoding="utf-8",
-                    )
-
-                return answer
+                return {
+                    "source": Path(csv_path).name,
+                    "question": question,
+                    "preparation": preparation,
+                    "requetes": trace_sql,
+                    "dernier_resultat": last_result,
+                    "reponse": response.output_text or "Gemini n'a pas renvoyé de réponse.",
+                }
 
             if not tools or len(calls) != 1:
-                return "Cette version accepte un appel SQL par tour."
+                raise ValueError("Cette version accepte un appel SQL par tour.")
 
             call = calls[0]
             history.extend(step.model_dump() for step in steps)
             sql = (call.arguments or {}).get("sql")
             try:
-                if call.name != "run_sql":
-                    raise ValueError(f"Outil inconnu : {call.name}")
+                if call.name != "run_sql" or not isinstance(sql, str):
+                    raise ValueError("L'outil run_sql attend une requête SQL.")
 
                 result = run_sql(connection, sql)
                 last_result = result
@@ -160,6 +144,21 @@ def answer_question(csv_path, question,chart_path=None, report_path=None):
                 "call_id": call.id,
                 "result": [{"type": "text", "text": json.dumps(result, default=str)}],
             })
+
+
+def answer_question(csv_path, question, chart_path=None, report_path=None):
+    report = analyze_question(csv_path, question, preparer=True)
+    if chart_path is not None and report["dernier_resultat"] is not None:
+        export_chart(report["dernier_resultat"], question, chart_path)
+    if report_path is not None:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(
+            json.dumps(report, indent=2, ensure_ascii=False, default=str),
+            encoding="utf-8",
+        )
+    return report["reponse"]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Poser une question sur un CSV.")
     parser.add_argument("csv_path")

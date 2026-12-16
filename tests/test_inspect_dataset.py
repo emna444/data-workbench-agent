@@ -7,10 +7,16 @@ from inspect_dataset import inspect_dataset
 
 class InspectDatasetTests(unittest.TestCase):
     def test_reads_columns_and_counts_data_rows(self):
-        project_root = Path(__file__).resolve().parents[1]
-        csv_path = project_root / "examples" / "ventes.csv"
-
-        result = inspect_dataset(csv_path)
+        with TemporaryDirectory() as directory:
+            csv_path = Path(directory) / "ventes.csv"
+            csv_path.write_text(
+                "facture,produit,quantite,prix\n"
+                "F001,Clavier,2,35.00\n"
+                "F001,Souris,1,18.50\n"
+                "F002,Ecran,1,129.90\n",
+                encoding="utf-8",
+            )
+            result = inspect_dataset(csv_path)
 
         self.assertEqual(result["columns"], ["facture", "produit", "quantite", "prix"])
         self.assertEqual(result["row_count"], 3)
