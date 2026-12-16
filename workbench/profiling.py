@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 import duckdb
-from exploration import explorer_colonne
+from workbench.exploration import explorer_colonne
 def quote_identifier(name):
     return '"' + name.replace('"', '""') + '"'
 
@@ -73,7 +73,7 @@ def prepare_table(connection):
         "lignes_apres": after,
     }
 
-def profile_dataset(csv_path,*,preparer=False):
+def profile_dataset(csv_path, *, preparer=False, inclure_apercu=False):
     with duckdb.connect() as connection:
         connection.read_csv(str(csv_path), header=True).create("donnees")
 
@@ -129,6 +129,11 @@ def profile_dataset(csv_path,*,preparer=False):
             "doublons_exacts": row_count - unique_count,
             "colonnes": profiles,
         }
+        if inclure_apercu:
+            report["apercu"] = {
+                "colonnes": [profile["column_name"] for profile in profiles],
+                "lignes": connection.execute("SELECT * FROM donnees LIMIT 12").fetchall(),
+            }
         if preparer:
             report["preparation"] = prepare_table(connection)
             if args.sortie is not None:
