@@ -40,5 +40,7 @@ En développement, lance l’API ci-dessus et `npm.cmd --prefix frontend run dev
 npm.cmd --prefix frontend run build
 ```
 ## Démarrage avec Docker
+```powershell
 docker build -t data-workbench .
 docker run --rm --env-file .env --mount type=volume,source=data-workbench,target=/data -p 127.0.0.1:8081:8000 data-workbench
+```
